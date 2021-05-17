@@ -16,19 +16,6 @@ impl<T> StreamingPeekableIter<T>
 where
     T: io::Read,
 {
-    /// Return a new instance from `read` which will stop decoding packet lines when receiving one of the given `delimiters`.
-    pub fn new(read: T, delimiters: &'static [PacketLine<'static>]) -> Self {
-        StreamingPeekableIter {
-            read,
-            buf: vec![0; MAX_LINE_LEN],
-            peek_buf: Vec::new(),
-            delimiters,
-            fail_on_err_lines: false,
-            is_done: false,
-            stopped_at: None,
-        }
-    }
-
     fn read_line_inner<'a>(reader: &mut T, buf: &'a mut Vec<u8>) -> io::Result<Result<PacketLine<'a>, decode::Error>> {
         let (hex_bytes, data_bytes) = buf.split_at_mut(4);
         reader.read_exact(hex_bytes)?;
@@ -122,22 +109,6 @@ where
             self.stopped_at = stopped_at;
             res
         }
-    }
-
-    /// Modify the peek buffer, overwriting the byte at `position` with the given byte to `replace_with` while truncating
-    /// it to contain only bytes until the newly replaced `position`.
-    ///
-    /// This is useful if you would want to remove 'special bytes' hidden behind, say a NULL byte to disappear and allow
-    /// standard line readers to read the next line as usual.
-    ///
-    /// **Note** that `position` does not include the 4 bytes prefix (they are invisible outside the reader)
-    pub fn peek_buffer_replace_and_truncate(&mut self, position: usize, replace_with: u8) {
-        let position = position + U16_HEX_BYTES;
-        self.peek_buf[position] = replace_with;
-
-        let new_len = position + 1;
-        self.peek_buf.truncate(new_len);
-        self.peek_buf[..4].copy_from_slice(&crate::encode::u16_to_hex((new_len) as u16));
     }
 
     /// Peek the next packet line without consuming it.
