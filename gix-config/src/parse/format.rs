@@ -9,7 +9,7 @@
 
 use bstr::BString;
 
-use crate::parse::{self, Event};
+use crate::parse::{self, EventRef};
 
 /// How key/value lines beneath a section header are indented.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -78,20 +78,28 @@ impl Default for Options {
 ///
 /// Returns a [`parse::Error`] if `input` is not a syntactically valid git-config file.
 pub fn normalize(input: &[u8], options: &Options) -> Result<BString, parse::Error> {
-    let events = parse::Events::from_bytes(input, None)?.into_vec();
+    let parsed = parse::Events::from_bytes(input, None)?;
+    let events: Vec<_> = parsed.iter().collect();
     Ok(normalize_events(&events, options))
 }
 
-fn detect_newline(events: &[Event<'_>]) -> &'static [u8] {
-    for event in events {
-        if let Event::Newline(n) = event {
-            return if n.contains(&b'\r') { b"\r\n" } else { b"\n" };
+fn detect_newline(events: &[EventRef<'_>]) -> &'static [u8] {
+    for (index, event) in events.iter().enumerate() {
+        if let EventRef::Newline(n) = event {
+            let cr_is_attached_to_comment = index.checked_sub(1).is_some_and(
+                |previous| matches!(events[previous], EventRef::Comment { text, .. } if text.ends_with(b"\r")),
+            );
+            return if n.contains(&b'\r') || cr_is_attached_to_comment {
+                b"\r\n"
+            } else {
+                b"\n"
+            };
         }
     }
     b"\n"
 }
 
-fn normalize_events(events: &[Event<'_>], opts: &Options) -> BString {
+fn normalize_events(events: &[EventRef<'_>], opts: &Options) -> BString {
     let newline: &[u8] = match opts.newline {
         Newline::Detect => detect_newline(events),
         Newline::Lf => b"\n",
@@ -106,77 +114,85 @@ fn normalize_events(events: &[Event<'_>], opts: &Options) -> BString {
     let mut out: Vec<u8> = Vec::with_capacity(events.len() * 8);
     let mut in_section = false;
     let mut line_has_content = false;
+    let mut consecutive_blank_lines = 0usize;
     let mut i = 0;
 
     while i < events.len() {
-        match &events[i] {
+        match events[i] {
             // Standalone, insignificant whitespace is dropped; we synthesize whitespace
             // deterministically around the structural events below.
-            Event::Whitespace(_) => {
+            EventRef::Whitespace(_) => {
                 i += 1;
             }
-            Event::SectionHeader(_) => {
+            EventRef::SectionHeader { .. } => {
                 events[i].write_to(&mut out).expect("write to Vec is infallible");
                 in_section = true;
                 line_has_content = true;
+                consecutive_blank_lines = 0;
                 i += 1;
             }
-            Event::SectionValueName(_) => {
+            EventRef::SectionValueName(_) => {
                 if in_section && !line_has_content {
                     out.extend_from_slice(&indent);
                 }
                 events[i].write_to(&mut out).expect("write to Vec is infallible");
                 line_has_content = true;
+                consecutive_blank_lines = 0;
                 i += 1;
             }
-            Event::KeyValueSeparator => {
+            EventRef::KeyValueSeparator => {
                 if opts.spaces_around_separator {
                     out.extend_from_slice(b" = ");
                 } else {
                     out.push(b'=');
                 }
                 line_has_content = true;
+                consecutive_blank_lines = 0;
                 i += 1;
             }
-            Event::Value(_) | Event::ValueDone(_) => {
+            EventRef::Value(_) | EventRef::ValueNotDone(_) | EventRef::ValueDone(_) => {
                 events[i].write_to(&mut out).expect("write to Vec is infallible");
                 line_has_content = true;
+                consecutive_blank_lines = 0;
                 i += 1;
             }
-            // A line-continuation span: emit everything verbatim through the closing `ValueDone`,
-            // so whitespace that the parser folded into the continued value is never touched.
-            Event::ValueNotDone(_) => {
-                loop {
-                    let is_done = matches!(events[i], Event::ValueDone(_));
-                    events[i].write_to(&mut out).expect("write to Vec is infallible");
-                    i += 1;
-                    if is_done || i >= events.len() {
-                        break;
-                    }
-                }
-                line_has_content = true;
-            }
-            Event::Comment(_) => {
+            EventRef::Comment { tag, text } => {
                 if line_has_content {
                     // Inline comment trailing a value/header: one space before the marker.
                     out.push(b' ');
                 } else if in_section {
                     out.extend_from_slice(&indent);
                 }
-                events[i].write_to(&mut out).expect("write to Vec is infallible");
+                out.push(tag);
+                let text: &[u8] = text.as_ref();
+                let newline_follows = events
+                    .get(i + 1)
+                    .is_some_and(|event| matches!(event, EventRef::Newline(_)));
+                out.extend_from_slice(if newline_follows {
+                    text.strip_suffix(b"\r").unwrap_or(text)
+                } else {
+                    text
+                });
                 line_has_content = true;
+                consecutive_blank_lines = 0;
                 i += 1;
             }
-            Event::Newline(n) => {
-                let mut count = n.iter().filter(|&&b| b == b'\n').count();
-                if let Some(max_blank) = opts.max_consecutive_blank_lines {
-                    // `count` newlines produce `count - 1` blank lines.
-                    count = count.min(max_blank + 1);
+            EventRef::Newline(n) => {
+                for _ in 0..n.iter().filter(|&&b| b == b'\n').count() {
+                    let is_blank_line = !line_has_content;
+                    let should_emit = opts
+                        .max_consecutive_blank_lines
+                        .is_none_or(|max_blank| !is_blank_line || consecutive_blank_lines < max_blank);
+                    if should_emit {
+                        out.extend_from_slice(newline);
+                    }
+                    if is_blank_line {
+                        consecutive_blank_lines = consecutive_blank_lines.saturating_add(1);
+                    } else {
+                        consecutive_blank_lines = 0;
+                    }
+                    line_has_content = false;
                 }
-                for _ in 0..count {
-                    out.extend_from_slice(newline);
-                }
-                line_has_content = false;
                 i += 1;
             }
         }
