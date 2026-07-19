@@ -1,13 +1,24 @@
+#[crate::bisync::only_async]
 use futures_lite::io::AsyncWriteExt;
+#[crate::bisync::only_sync]
+use std::io::Write;
+
+#[crate::bisync::only_async]
 use gix_transport::client::{
     self,
     async_io::{ExtendedBufRead, Transport, TransportV2Ext},
+};
+#[crate::bisync::only_sync]
+use gix_transport::client::{
+    self,
+    blocking_io::{ExtendedBufRead, Transport, TransportV2Ext},
 };
 
 use crate::{Command, fetch::Arguments};
 
 impl Arguments {
     /// Send fetch arguments to the server, and indicate this is the end of negotiations only if `add_done_argument` is present.
+    #[crate::bisync::bisync]
     pub async fn send<'a, T: Transport + 'a>(
         &mut self,
         transport: &'a mut T,
